@@ -1,31 +1,35 @@
 import json
 import os
 import re
+import time
+from dataclasses import dataclass
 from math import ceil
 from collections.abc import Sequence
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 from uuid import uuid4
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+import httpx
 from langchain_core.documents import Document
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_google_genai._common import GoogleGenerativeAIError
 from pydantic import BaseModel, Field
 from rank_bm25 import BM25Okapi
-from youtube_transcript_api import YouTubeTranscriptApi
-from youtube_transcript_api._errors import YouTubeTranscriptApiException
 
 load_dotenv()
 
 MAX_TRANSCRIPT_CHARACTERS = 200_000
 CHUNK_CHARACTERS = 1_200
 MAX_RETRIEVAL_DOCUMENTS = 3
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 CACHE_DIRECTORY = Path(__file__).resolve().parent / "cache"
+SUPADATA_BASE_URL = "https://api.supadata.ai/v1"
+SUPADATA_TIMEOUT_SECONDS = 30
+SUPADATA_JOB_TIMEOUT_SECONDS = 90
 VIDEO_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{11}$")
 WORD_PATTERN = re.compile(r"[a-z0-9]+")
 QUERY_STOPWORDS = frozenset(
@@ -55,6 +59,13 @@ class IngestRequest(BaseModel):
 class AskRequest(BaseModel):
     session_id: str
     question: str = Field(min_length=1, max_length=2000)
+
+
+@dataclass(frozen=True)
+class CaptionSegment:
+    text: str
+    start: float
+    duration: float
 
 
 def extract_video_id(url: str) -> str:
@@ -131,9 +142,171 @@ def retrieve_documents(
     return [documents[index] for index in ranked[:MAX_RETRIEVAL_DOCUMENTS]]
 
 
-def load_cached_transcript(
+def supadata_request(
+    client: httpx.Client,
+    path: str,
+    *,
+    params: dict[str, str] | None = None,
+) -> tuple[httpx.Response, dict[str, object]]:
+    try:
+        response = client.get(f"{SUPADATA_BASE_URL}{path}", params=params)
+    except httpx.TimeoutException as error:
+        raise HTTPException(
+            status_code=504,
+            detail="Supadata timed out while retrieving captions. Please try again.",
+        ) from error
+    except httpx.RequestError as error:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not connect to the captions provider. Please try again.",
+        ) from error
+
+    try:
+        payload = response.json()
+    except ValueError as error:
+        raise HTTPException(
+            status_code=502,
+            detail="The captions provider returned an invalid response.",
+        ) from error
+
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=502,
+            detail="The captions provider returned an invalid response.",
+        )
+
+    if response.status_code == 206:
+        raise HTTPException(
+            status_code=422,
+            detail="The captions provider found no existing transcript for this video.",
+        )
+    if response.status_code in {401, 403}:
+        raise HTTPException(
+            status_code=503,
+            detail="The Supadata API key is invalid or does not have access to transcripts.",
+        )
+    if response.status_code in {402, 429}:
+        raise HTTPException(
+            status_code=429,
+            detail="The Supadata plan limit was reached. Check your account usage and plan.",
+        )
+    if response.is_error:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Supadata could not retrieve captions (HTTP {response.status_code}).",
+        )
+
+    return response, payload
+
+
+def fetch_supadata_transcript(video_url: str) -> dict[str, object]:
+    api_key = os.getenv("SUPADATA_API_KEY")
+    if not api_key:
+        raise HTTPException(
+            status_code=503,
+            detail="Set SUPADATA_API_KEY on the backend to load this video's captions.",
+        )
+
+    timeout = httpx.Timeout(SUPADATA_TIMEOUT_SECONDS)
+    with httpx.Client(
+        timeout=timeout,
+        headers={"x-api-key": api_key},
+    ) as client:
+        response, payload = supadata_request(
+            client,
+            "/transcript",
+            params={
+                "url": video_url,
+                "lang": "en",
+                "mode": "native",
+            },
+        )
+        if response.status_code != 202:
+            return payload
+
+        job_id = payload.get("jobId")
+        if not isinstance(job_id, str) or not job_id:
+            raise HTTPException(
+                status_code=502,
+                detail="The captions provider returned an invalid job response.",
+            )
+
+        deadline = time.monotonic() + SUPADATA_JOB_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            time.sleep(1)
+            _, job = supadata_request(
+                client,
+                f"/transcript/{quote(job_id, safe='')}",
+            )
+            status = job.get("status")
+            if status == "completed":
+                return job
+            if status == "failed":
+                raise HTTPException(
+                    status_code=502,
+                    detail="The captions provider could not complete the transcript job.",
+                )
+            if status not in {"queued", "active"}:
+                raise HTTPException(
+                    status_code=502,
+                    detail="The captions provider returned an unknown transcript job status.",
+                )
+
+    raise HTTPException(
+        status_code=504,
+        detail="Caption retrieval took too long. Please try again.",
+    )
+
+
+def supadata_payload_to_documents(payload: dict[str, object]) -> list[Document]:
+    content = payload.get("content")
+    if not isinstance(content, list):
+        raise HTTPException(
+            status_code=502,
+            detail="The captions provider returned transcript data in an unsupported format.",
+        )
+
+    segments: list[CaptionSegment] = []
+    try:
+        for item in content:
+            if not isinstance(item, dict):
+                raise ValueError("Invalid transcript segment")
+            text = item["text"]
+            offset = float(item["offset"])
+            duration = float(item["duration"])
+            if not isinstance(text, str) or offset < 0 or duration < 0:
+                raise ValueError("Invalid transcript segment")
+            segments.append(
+                CaptionSegment(
+                    text=text,
+                    start=offset / 1000,
+                    duration=duration / 1000,
+                )
+            )
+    except (KeyError, TypeError, ValueError) as error:
+        raise HTTPException(
+            status_code=502,
+            detail="The captions provider returned an invalid transcript segment.",
+        ) from error
+
+    documents = captions_to_documents(segments)
+    if not documents:
+        raise HTTPException(
+            status_code=422,
+            detail="The captions provider returned no readable captions.",
+        )
+    transcript_length = sum(len(document.page_content) for document in documents)
+    if transcript_length > MAX_TRANSCRIPT_CHARACTERS:
+        raise HTTPException(
+            status_code=413,
+            detail="This transcript is too long to process. Try a shorter video.",
+        )
+    return documents
+
+
+def load_transcript_cache(
     video_id: str,
-) -> tuple[list[Document], str, bool] | None:
+) -> tuple[list[Document], str] | None:
     cache_path = CACHE_DIRECTORY / f"{video_id}.json"
     try:
         cached = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -142,7 +315,7 @@ def load_cached_transcript(
     except (OSError, json.JSONDecodeError) as error:
         raise HTTPException(
             status_code=500,
-            detail="The saved transcript cache could not be read. Remove the backend/cache file and try again.",
+            detail="The local transcript cache could not be read.",
         ) from error
 
     try:
@@ -152,7 +325,7 @@ def load_cached_transcript(
             or not isinstance(cached["documents"], list)
             or not cached["documents"]
         ):
-            raise ValueError("Invalid cache metadata")
+            return None
         documents = [
             Document(
                 page_content=item["page_content"],
@@ -164,28 +337,25 @@ def load_cached_transcript(
             for item in cached["documents"]
         ]
         language = str(cached["language"])
-        is_generated = bool(cached["is_generated"])
     except (KeyError, TypeError, ValueError) as error:
         raise HTTPException(
             status_code=500,
-            detail="The saved transcript cache is invalid. Remove the backend/cache file and try again.",
+            detail="The local transcript cache is invalid. Remove its file and retry.",
         ) from error
 
-    return documents, language, is_generated
+    return documents, language
 
 
-def save_cached_transcript(
+def save_transcript_cache(
     video_id: str,
     documents: list[Document],
     language: str,
-    is_generated: bool,
 ) -> None:
     cache_path = CACHE_DIRECTORY / f"{video_id}.json"
     cached = {
         "version": CACHE_VERSION,
         "video_id": video_id,
         "language": language,
-        "is_generated": is_generated,
         "documents": [
             {
                 "page_content": document.page_content,
@@ -201,8 +371,23 @@ def save_cached_transcript(
     except OSError as error:
         raise HTTPException(
             status_code=500,
-            detail="The transcript cache could not be saved. Check backend/cache permissions.",
+            detail="The local transcript cache could not be saved.",
         ) from error
+
+
+def load_video_transcript(video_id: str) -> tuple[list[Document], str]:
+    cached = load_transcript_cache(video_id)
+    if cached:
+        return cached
+
+    video_url = f"https://www.youtube.com/watch?v={video_id}"
+    payload = fetch_supadata_transcript(video_url)
+    documents = supadata_payload_to_documents(payload)
+    language_code = payload.get("lang")
+    language_code = language_code if isinstance(language_code, str) else "en"
+    language = "English" if language_code.casefold().startswith("en") else language_code
+    save_transcript_cache(video_id, documents, language)
+    return documents, language
 
 
 def response_to_text(content: object) -> str:
@@ -255,7 +440,7 @@ def gemini_http_exception(error: GoogleGenerativeAIError, action: str) -> HTTPEx
     )
 
 
-def captions_to_documents(captions: Sequence[object]) -> list[Document]:
+def captions_to_documents(captions: Sequence[CaptionSegment]) -> list[Document]:
     documents: list[Document] = []
     lines: list[str] = []
     chunk_start = 0.0
@@ -312,57 +497,7 @@ def health() -> dict[str, str]:
 @app.post("/api/ingest")
 def ingest_video(request: IngestRequest) -> dict[str, object]:
     video_id = extract_video_id(request.url)
-    cached_transcript = load_cached_transcript(video_id)
-    if cached_transcript:
-        documents, language, is_generated = cached_transcript
-    else:
-        try:
-            available_transcripts = list(YouTubeTranscriptApi().list(video_id))
-        except YouTubeTranscriptApiException as error:
-            raise HTTPException(
-                status_code=422,
-                detail="Captions could not be loaded. The video may be unavailable, have no captions, or block transcript access.",
-            ) from error
-
-        if not available_transcripts:
-            raise HTTPException(
-                status_code=422,
-                detail="This video does not have captions available to read.",
-            )
-
-        transcript = next(
-            (
-                item
-                for item in available_transcripts
-                if item.language_code.lower().startswith("en")
-            ),
-            available_transcripts[0],
-        )
-        try:
-            fetched_transcript = transcript.fetch()
-        except YouTubeTranscriptApiException as error:
-            raise HTTPException(
-                status_code=422,
-                detail="Captions were found, but YouTube did not allow them to be retrieved.",
-            ) from error
-
-        documents = captions_to_documents(fetched_transcript.snippets)
-        if not documents:
-            raise HTTPException(
-                status_code=422,
-                detail="The captions for this video are empty.",
-            )
-        transcript_length = sum(len(document.page_content) for document in documents)
-        if transcript_length > MAX_TRANSCRIPT_CHARACTERS:
-            raise HTTPException(
-                status_code=413,
-                detail="This transcript is too long to process. Try a shorter video.",
-            )
-
-        language = transcript.language
-        is_generated = transcript.is_generated
-        save_cached_transcript(video_id, documents, language, is_generated)
-
+    documents, language = load_video_transcript(video_id)
     index = BM25Okapi([tokenize(document.page_content) for document in documents])
     session_id = str(uuid4())
     SESSIONS[session_id] = (video_id, index, documents)
@@ -372,7 +507,6 @@ def ingest_video(request: IngestRequest) -> dict[str, object]:
         "video_id": video_id,
         "video_url": f"https://www.youtube.com/watch?v={video_id}",
         "language": language,
-        "is_generated": is_generated,
         "chunk_count": len(documents),
     }
 

@@ -125,7 +125,7 @@ function App() {
             youtube.com/watch?v=iqrJVLPD_6o
             <Icon name="arrow" size={15} />
           </a>
-          <div className="form-hint"><Icon name="clock" size={14} /> Captions and search index are cached locally</div>
+          <div className="form-hint"><Icon name="clock" size={14} /> Existing captions are cached for reuse</div>
         </div>
 
         {error && (
@@ -154,7 +154,7 @@ function App() {
                 youtube.com/watch?v={video.video_id}
               </a>
               <p className="video-meta">
-                {video.language} captions{video.is_generated ? " · auto-generated" : " · creator-provided"} · {video.chunk_count} transcript sections
+                {video.language} captions · {video.chunk_count} transcript sections
               </p>
             </div>
           </div>

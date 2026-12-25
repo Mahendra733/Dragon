@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from fastapi import HTTPException
 from langchain_google_genai._common import GoogleGenerativeAIError
@@ -42,8 +42,8 @@ class ExtractVideoIdTests(unittest.TestCase):
 class CaptionChunkTests(unittest.TestCase):
     def test_chunks_keep_timestamps_and_source_ranges(self) -> None:
         captions = [
-            SimpleNamespace(text="First line", start=0.5, duration=1.5),
-            SimpleNamespace(text="Second line", start=2.0, duration=2.0),
+            main.CaptionSegment(text="First line", start=0.5, duration=1.5),
+            main.CaptionSegment(text="Second line", start=2.0, duration=2.0),
         ]
 
         documents = captions_to_documents(captions)
@@ -56,10 +56,101 @@ class CaptionChunkTests(unittest.TestCase):
 
     def test_skips_empty_captions(self) -> None:
         documents = captions_to_documents(
-            [SimpleNamespace(text=" \n ", start=0.0, duration=1.0)]
+            [main.CaptionSegment(text=" \n ", start=0.0, duration=1.0)]
         )
 
         self.assertEqual(documents, [])
+
+
+class SupadataTranscriptTests(unittest.TestCase):
+    def test_requests_native_captions_and_polls_async_jobs(self) -> None:
+        initial_response = SimpleNamespace(
+            status_code=202,
+            is_error=False,
+            json=lambda: {"jobId": "job-1"},
+        )
+        completed_response = SimpleNamespace(
+            status_code=200,
+            is_error=False,
+            json=lambda: {"status": "completed", "content": []},
+        )
+        client = MagicMock()
+        client.__enter__.return_value = client
+        client.get.side_effect = [initial_response, completed_response]
+
+        with (
+            patch.dict(main.os.environ, {"SUPADATA_API_KEY": "test-key"}),
+            patch("main.httpx.Client", return_value=client) as client_factory,
+            patch("main.time.sleep"),
+        ):
+            result = main.fetch_supadata_transcript(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+            )
+
+        self.assertEqual(result, {"status": "completed", "content": []})
+        self.assertEqual(
+            client_factory.call_args.kwargs["headers"],
+            {"x-api-key": "test-key"},
+        )
+        self.assertEqual(
+            client.get.call_args_list[0].kwargs["params"],
+            {
+                "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "lang": "en",
+                "mode": "native",
+            },
+        )
+        self.assertEqual(
+            client.get.call_args_list[1].args[0],
+            "https://api.supadata.ai/v1/transcript/job-1",
+        )
+
+    def test_converts_provider_offsets_into_timestamped_documents(self) -> None:
+        documents = main.supadata_payload_to_documents(
+            {
+                "lang": "en",
+                "content": [
+                    {"text": "The ocean is blue.", "offset": 12_000, "duration": 2_000},
+                    {"text": "The moon is bright.", "offset": 64_000, "duration": 2_500},
+                ],
+            }
+        )
+
+        self.assertEqual(len(documents), 1)
+        self.assertIn("[00:12] The ocean is blue.", documents[0].page_content)
+        self.assertIn("[01:04] The moon is bright.", documents[0].page_content)
+        self.assertEqual(documents[0].metadata["start_seconds"], 12.0)
+        self.assertEqual(documents[0].metadata["end_seconds"], 66.5)
+
+    def test_rejects_invalid_provider_segments(self) -> None:
+        with self.assertRaises(HTTPException) as raised:
+            main.supadata_payload_to_documents(
+                {"content": [{"text": "Missing timing"}]}
+            )
+
+        self.assertEqual(raised.exception.status_code, 502)
+
+    def test_reuses_transcript_cache_without_another_provider_request(self) -> None:
+        payload = {
+            "lang": "en",
+            "content": [
+                {"text": "The ocean is blue.", "offset": 12_000, "duration": 2_000}
+            ],
+        }
+        with TemporaryDirectory() as directory:
+            with (
+                patch("main.CACHE_DIRECTORY", Path(directory)),
+                patch(
+                    "main.fetch_supadata_transcript",
+                    Mock(return_value=payload),
+                ) as fetch_transcript,
+            ):
+                first = main.load_video_transcript("dQw4w9WgXcQ")
+                second = main.load_video_transcript("dQw4w9WgXcQ")
+
+        self.assertEqual(fetch_transcript.call_count, 1)
+        self.assertEqual(first, second)
+        self.assertEqual(first[1], "English")
 
 
 class LocalRetrievalTests(unittest.TestCase):
@@ -169,49 +260,28 @@ class RagFlowTests(unittest.TestCase):
                     ]
                 )
 
-        fetch_transcript = Mock(
-            return_value=SimpleNamespace(
-                snippets=[
-                    SimpleNamespace(
-                        text="The ocean is blue.", start=12.0, duration=2.0
-                    )
-                ]
+        documents = [
+            main.Document(
+                page_content="[00:12] The ocean is blue.",
+                metadata={"start_seconds": 12.0, "end_seconds": 14.0},
             )
-        )
-        transcript = SimpleNamespace(
-            language="English",
-            language_code="en",
-            is_generated=False,
-            fetch=fetch_transcript,
-        )
-        transcript_api = SimpleNamespace(list=Mock(return_value=[transcript]))
-        with TemporaryDirectory() as cache_directory:
-            with (
-                patch("main.CACHE_DIRECTORY", Path(cache_directory)),
-                patch("main.require_api_key", return_value="test-key"),
-                patch(
-                    "main.YouTubeTranscriptApi",
-                    return_value=transcript_api,
-                ),
-                patch("main.ChatGoogleGenerativeAI", return_value=FakeChat()),
-            ):
-                video = main.ingest_video(
-                    main.IngestRequest(url="https://youtu.be/dQw4w9WgXcQ")
+        ]
+        with (
+            patch("main.load_video_transcript", return_value=(documents, "en")),
+            patch("main.require_api_key", return_value="test-key"),
+            patch("main.ChatGoogleGenerativeAI", return_value=FakeChat()),
+        ):
+            video = main.ingest_video(
+                main.IngestRequest(url="https://youtu.be/dQw4w9WgXcQ")
+            )
+            result = main.ask_question(
+                main.AskRequest(
+                    session_id=str(video["session_id"]),
+                    question="What color is the ocean?",
                 )
-                cached_video = main.ingest_video(
-                    main.IngestRequest(url="https://youtu.be/dQw4w9WgXcQ")
-                )
-                result = main.ask_question(
-                    main.AskRequest(
-                        session_id=str(video["session_id"]),
-                        question="What color is the ocean?",
-                    )
-                )
-                main.SESSIONS.pop(str(video["session_id"]), None)
-                main.SESSIONS.pop(str(cached_video["session_id"]), None)
+            )
+            main.SESSIONS.pop(str(video["session_id"]), None)
 
-        self.assertEqual(transcript_api.list.call_count, 1)
-        self.assertEqual(fetch_transcript.call_count, 1)
         self.assertIn("[00:12] The ocean is blue.", str(prompted_messages))
         self.assertEqual(result["answer"], "The transcript says the ocean is blue.")
         self.assertEqual(result["sources"][0]["timestamp"], "00:12")
