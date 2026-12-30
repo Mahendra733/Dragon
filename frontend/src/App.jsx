@@ -101,8 +101,7 @@ function App() {
     <main className="page-shell">
       <header className="topbar">
         <a className="brand" href="/" aria-label="Dragon home">
-          <span className="brand-mark"><Icon name="play" size={15} /></span>
-          <span>dragon<span className="brand-period">.</span></span>
+          <img className="brand-logo" src="/dragon-logo.png" alt="Dragon" />
         </a>
         <div className="topbar-note"><span className="status-dot" /> Most anticipated movie of 2027</div>
       </header>

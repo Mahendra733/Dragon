@@ -22,9 +22,8 @@ button:focus-visible, input:focus-visible, a:focus-visible { outline: 3px solid 
 
 .page-shell { width: min(100% - 48px, 960px); margin: 0 auto; }
 .topbar { height: 82px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #edeee9; }
-.brand { display: inline-flex; align-items: center; gap: 9px; color: var(--ink); text-decoration: none; font-family: Manrope, sans-serif; font-size: 20px; font-weight: 800; letter-spacing: -1.1px; }
-.brand-mark { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 9px; background: var(--red); color: white; }
-.brand-period { color: #d66b73; }
+.brand { display: inline-flex; align-items: center; text-decoration: none; }
+.brand-logo { display: block; width: 112px; height: auto; }
 .topbar-note { display: flex; align-items: center; gap: 8px; color: #74776f; font-size: 12px; font-weight: 500; }
 .status-dot, .live-dot { width: 7px; height: 7px; border-radius: 50%; background: #cf5963; }
 
@@ -132,8 +131,7 @@ h1 span { color: var(--red); font-family: Georgia, serif; font-weight: 400; font
 @media (max-width: 420px) {
   .page-shell { width: calc(100% - 28px); }
   .topbar { height: 62px; }
-  .brand { gap: 7px; font-size: 18px; }
-  .brand-mark { width: 26px; height: 26px; }
+  .brand-logo { width: 96px; }
   .topbar-note { gap: 6px; font-size: 9px; }
   .hero { padding: 42px 0 25px; }
   .eyebrow { gap: 7px; font-size: 9px; letter-spacing: 1px; }
